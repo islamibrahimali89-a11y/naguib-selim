@@ -1287,14 +1287,16 @@ async function saveInspection() {
   btn.disabled = true; btn.textContent = '⏳ جاري الحفظ...';
   const techId = document.getElementById('a-tech').value;
   const techUser = allUsers.find(u => u.id === techId);
-  const uploadedLinks = await uploadAllFiles('a');
+  /* رقم المعاينة بيتولّد قبل الرفع عشان يدخل في اسم الملف على التخزين */
+  const newInspId = Date.now();
+  const uploadedLinks = await uploadAllFiles('a', newInspId);
   // coords يحتوي إما إحداثيات أو رابط Google Maps مباشر
   const coordsVal = document.getElementById('a-crd').value.trim();
   const pasteVal  = document.getElementById('a-crd-paste').value.trim();
   // لو a-crd فاضي بس فيه paste → احفظ الـ paste كـ coords
   const finalCoords = coordsVal || pasteVal || '';
   const { error } = await sb.from('inspections').insert({
-    id: Date.now(),
+    id: newInspId,
     client_name: name, phone, address: addr,
     coords: finalCoords,
     tech_user: techId, tech_name: techUser?.name || '',
@@ -1908,7 +1910,7 @@ async function saveUpdate() {
 
     /* (3) الرفع بعد التحقق، وبنضم عليه أي ملف فضل من محاولة فشلت قبل كده */
     const held     = orphanGuard[activeUpdateId] || [];
-    const uploaded = await uploadAllFiles('um');
+    const uploaded = await uploadAllFiles('um', activeUpdateId);
     const newLinks = [...held, ...uploaded];
     orphanGuard[activeUpdateId] = newLinks;
 
@@ -2099,7 +2101,13 @@ function renderPendingFiles(key) {
   }).join('');
 }
 
-async function uploadAllFiles(key) {
+/* inspId = رقم المعاينة. بندخّله في اسم الملف على التخزين عشان الملف
+   يبقى مربوط بالمعاينة من اسمه نفسه، مش بالرابط المحفوظ في العمود بس.
+   كده لو الرابط ضاع لأي سبب، السيرفر يلاقي الملف بنفسه من رقم المعاينة
+   (والبياع بيدوّر برقم التليفون → المعاينة → الملف).
+   بنستخدم رقم المعاينة مش رقم التليفون عن قصد: الـ bucket عام، فلو
+   التليفون في الرابط يبقى أي حد يعرف رقم عميل يفتح معاينته. */
+async function uploadAllFiles(key, inspId) {
   const files = pendingFiles[key];
   if (!files.length) return [];
   const progEl = document.getElementById(key + '-prog');
@@ -2118,7 +2126,7 @@ async function uploadAllFiles(key) {
       if (isPdf) {
         // PDF → Supabase Storage bucket: inspections-files (public)
         const safeName  = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const filePath  = 'pdfs/' + Date.now() + '_' + safeName;
+        const filePath  = 'pdfs/' + (inspId ? inspId + '_' : '') + Date.now() + '_' + safeName;
         const { error: upErr } = await sb.storage
           .from('inspections-files')
           .upload(filePath, file, { contentType: 'application/pdf', upsert: true });
