@@ -766,45 +766,15 @@ function cairoTime() {
 }
 
 // ============================================
-// AUTO-CLEANUP: مسح الملفات القديمة (أكتر من 2 يوم)
+// الاحتفاظ بملفات المعاينة
+// --------------------------------------------
+// كان فيه هنا تنظيف تلقائي بيشيل ملفات أي معاينة أقدم من يومين، وكان
+// بيشتغل مع كل دخول لأي مستخدم. ده كان بيمسح رابط الـ PDF من المعاينة
+// فالبياع يلاقي «ملف المعاينة اتمسح» رغم إن الفني رفعه فعلاً.
+// مدة الاحتفاظ المعتمدة سنة كاملة، وبيقوم بيها job شهري على السيرفر
+// (cron: monthly-storage-cleanup → cleanup-old-files) — مش من التطبيق.
+// ممنوع إرجاع أي تنظيف للملفات من هنا.
 // ============================================
-async function cleanupOldFiles() {
-  try {
-    var cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - 2);
-    var cutoffStr = cutoff.toISOString().split('T')[0];
-
-    var { data, error } = await sb.from('inspections')
-      .select('id, files, created_at')
-      .lt('created_at', cutoffStr + 'T00:00:00')
-      .not('files', 'is', null);
-
-    if (error || !data || !data.length) return;
-
-    var cleaned = 0;
-    for (var i = 0; i < data.length; i++) {
-      var r = data[i];
-      if (!r.files || !r.files.length) continue;
-
-      // مسح ملفات Supabase Storage (PDF)
-      var storagePaths = [];
-      r.files.forEach(function(f) {
-        if (f.url && f.url.includes('/storage/v1/object/public/inspections-files/')) {
-          var path = f.url.split('/inspections-files/')[1];
-          if (path) storagePaths.push(path);
-        }
-      });
-      if (storagePaths.length > 0) {
-        await sb.storage.from('inspections-files').remove(storagePaths);
-      }
-
-      // مسح الـ files array من الـ DB
-      await sb.from('inspections').update({ files: [] }).eq('id', r.id);
-      cleaned++;
-    }
-    if (cleaned > 0) console.log('[CLEANUP] Cleared files from ' + cleaned + ' inspections older than 2 days');
-  } catch(e) { console.log('[CLEANUP] Error:', e); }
-}
 
 // ============================================
 // LOGIN — with persistent session (localStorage)
@@ -932,9 +902,6 @@ async function initAdmin() {
   initAdminDash();
   populateTechSelect();
   setInterval(async () => { await loadAllData(); initAdminDash(); checkOffline(); }, 15000);
-
-  // تنظيف الملفات القديمة (أكتر من 2 يوم) — مرة واحدة عند الدخول
-  cleanupOldFiles();
 }
 
 async function loadAllData() {
@@ -1915,33 +1882,68 @@ function navToClient(coords) {
   } else window.open(`https://www.google.com/maps?q=${lat},${lng}`, '_blank');
 }
 
+/* ملفات اترفعت على التخزين بس لسه ملحقتش تترابط بالمعاينة (الحفظ فشل).
+   بنحتفظ بيها عشان إعادة المحاولة متعيدش الرفع ومتسيبش الملف ضايع. */
+const orphanGuard = {};
+
 async function saveUpdate() {
   const btn = document.getElementById('um-savebtn');
-  btn.disabled = true; btn.textContent = '⏳ جاري الحفظ...';
-  const uploadedLinks = await uploadAllFiles('um');
-  const r = allInspections.find(x => x.id === activeUpdateId);
-  const existingFiles = r?.files || [];
-  const newStatus = document.getElementById('um-st').value;
-  const statusChanged = r?.status !== newStatus;
+
+  /* (1) التحقق قبل أي رفع — الرفع الأول كان بيسيب الملف على التخزين
+     من غير ما يترابط لو التحقق رفض الحفظ. */
   const nswMsg = nswValidate();
-  if (nswMsg) { btn.disabled = false; btn.textContent = '💾 حفظ التحديث';
-                showToast('⚠️ ' + nswMsg); return; }
-  const nswList = nswCollect();
-  const updateData = {
-    status: newStatus,
-    notes: document.getElementById('um-nt').value.trim(),
-    files: [...existingFiles, ...uploadedLinks],
-    windows: nswList,
-    windows_count: nswList.length || (r?.windows_count || 0)
-  };
-  if (statusChanged) updateData.status_changed_at = cairoISO();
-  const { error } = await sb.from('inspections').update(updateData).eq('id', activeUpdateId);
-  btn.disabled = false; btn.textContent = '💾 حفظ التحديث';
-  if (error) { showToast('❌ خطأ: ' + error.message); return; }
-  closeModal('mod-update');
-  await loadAllData();
-  await renderTechToday();
-  showToast('✅ تم تحديث المعاينة');
+  if (nswMsg) { showToast('⚠️ ' + nswMsg); return; }
+
+  btn.disabled = true; btn.textContent = '⏳ جاري الحفظ...';
+  try {
+    /* (2) الملفات الموجودة بناخدها من الداتابيز مباشرة، مش من الكاش —
+       الكاش ممكن يكون قديم فنمسح رابط ملف موجود. */
+    const { data: fresh, error: readErr } = await sb.from('inspections')
+      .select('files, status, windows_count').eq('id', activeUpdateId).single();
+    if (readErr) throw new Error(readErr.message);
+
+    const existingFiles = Array.isArray(fresh?.files) ? fresh.files : [];
+    const newStatus     = document.getElementById('um-st').value;
+    const statusChanged = fresh?.status !== newStatus;
+
+    /* (3) الرفع بعد التحقق، وبنضم عليه أي ملف فضل من محاولة فشلت قبل كده */
+    const held     = orphanGuard[activeUpdateId] || [];
+    const uploaded = await uploadAllFiles('um');
+    const newLinks = [...held, ...uploaded];
+    orphanGuard[activeUpdateId] = newLinks;
+
+    /* (4) دمج من غير تكرار */
+    const seen  = new Set();
+    const files = [...existingFiles, ...newLinks].filter(f => {
+      const k = f && f.url; if (!k || seen.has(k)) return false;
+      seen.add(k); return true;
+    });
+
+    const nswList = nswCollect();
+    const updateData = {
+      status: newStatus,
+      notes: document.getElementById('um-nt').value.trim(),
+      files: files,
+      windows: nswList,
+      windows_count: nswList.length || (fresh?.windows_count || 0)
+    };
+    if (statusChanged) updateData.status_changed_at = cairoISO();
+
+    const { error } = await sb.from('inspections').update(updateData).eq('id', activeUpdateId);
+    if (error) throw new Error(error.message);
+
+    delete orphanGuard[activeUpdateId];
+    closeModal('mod-update');
+    await loadAllData();
+    await renderTechToday();
+    showToast('✅ تم تحديث المعاينة');
+  } catch (e) {
+    const held = (orphanGuard[activeUpdateId] || []).length;
+    showToast('❌ الحفظ فشل: ' + e.message
+      + (held ? ' — الملف اترفع ومحفوظ، اضغط حفظ تاني من غير ما ترفعه مرة تانية.' : ''));
+  } finally {
+    btn.disabled = false; btn.textContent = '💾 حفظ التحديث';
+  }
 }
 
 // ============================================
